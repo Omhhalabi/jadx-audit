@@ -457,6 +457,15 @@ def jadx_launcher_name() -> str:
     return "jadx.bat" if platform.system() == "Windows" else "jadx"
 
 
+def _dl_progress(done: int, total: int) -> str:
+    """Progress line for the jadx download. Separate so it is testable: the
+    74 MB download itself is not something --selftest can exercise."""
+    mb = done / 1048576
+    if total > 0:
+        return f"    {mb:.1f} MB of {total / 1048576:.1f} MB ({100 * done // total}%)"
+    return f"    {mb:.1f} MB"  # no Content-Length, so no percentage
+
+
 def install_jadx(dest_root: Path) -> Path:
     """Download and unpack the jadx release zip. Returns the launcher path."""
     target_dir = dest_root / f"jadx-{JADX_VERSION}"
@@ -470,7 +479,23 @@ def install_jadx(dest_root: Path) -> Path:
         ctx = ssl.create_default_context()
         req = urllib.request.Request(JADX_URL, headers={"User-Agent": "jadx_audit"})
         with urllib.request.urlopen(req, timeout=600, context=ctx) as r, zip_path.open("wb") as fh:
-            shutil.copyfileobj(r, fh)
+            # ~74 MB over a slow link is minutes of silence, which reads as a
+            # hang. Progress goes to a tty only, so redirected logs stay clean.
+            total = int(r.headers.get("Content-Length") or 0)
+            tty = sys.stdout.isatty()
+            done, last = 0, 0.0
+            while True:
+                chunk = r.read(1 << 18)
+                if not chunk:
+                    break
+                fh.write(chunk)
+                done += len(chunk)
+                if tty and (time.time() - last > 0.5 or done == total):
+                    last = time.time()
+                    print("\r" + _dl_progress(done, total), end="", flush=True)
+            if tty:
+                print()
+        log(f"downloaded {done / 1048576:.1f} MB")
     log(f"unpacking into {target_dir}")
     with zipfile.ZipFile(zip_path) as z:
         z.extractall(target_dir)
@@ -1470,6 +1495,13 @@ def selftest() -> int:
             failures.append("dex_header_stats mis-parsed a zeroed header")
         if "x" not in clip("x"):
             failures.append("clip() dropped a short line")
+        for args, want in ((( 1048576, 2097152), "    1.0 MB of 2.0 MB (50%)"),
+                           ((2097152, 2097152), "    2.0 MB of 2.0 MB (100%)"),
+                           ((1048576, 0), "    1.0 MB"),          # no Content-Length
+                           ((0, 0), "    0.0 MB")):               # must not divide by zero
+            got = _dl_progress(*args)
+            if got != want:
+                failures.append(f"_dl_progress{args}: expected {want!r}, got {got!r}")
         if http_probe("https://evil.example.com/x").get("skipped") is None:
             failures.append("http_probe did not refuse a host outside VALIDATION_HOSTS")
 
