@@ -30,6 +30,9 @@ downloaded on first run — the current release, into `~/.recon/jadx`, no sudo.
 Override that location with `JADX_AUDIT_HOME`, or point at an existing install
 with `--jadx /path/to/jadx`.
 
+Developed and tested on CPython 3.13. The 3.9 floor reflects the syntax used,
+not a run on 3.9 — if it breaks on an older interpreter, please open an issue.
+
 ```bash
 git clone https://github.com/Omhhalabi/jadx-audit
 cd jadx-audit
