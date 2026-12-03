@@ -781,6 +781,23 @@ PACKER_SIGNS = {
 }
 
 
+def kotlin_verdict(meta_classes: int, total_classes: int) -> str:
+    """Is this app actually Kotlin, or does it just bundle the Kotlin stdlib?
+
+    The stdlib rides in on any transitive dependency, so its presence in the zip
+    says nothing about the app's own language. @kotlin.Metadata on decompiled
+    classes does. Measured on a real Flutter app: 1 of 3899 classes carried it,
+    and that one came from kotlinx-coroutines - the earlier "Kotlin detected"
+    line was asserting a fact about dependencies as a fact about the app.
+
+    shortcut: 5% is a heuristic threshold, revisit if an app with heavy R8
+    metadata stripping reads as stdlib-only.
+    """
+    if total_classes <= 0:
+        return "unknown"
+    return "kotlin" if (100.0 * meta_classes / total_classes) >= 5.0 else "stdlib-only"
+
+
 def stage_framework(a: Audit, art: Dict[str, Any], srcdir: Path) -> Dict[str, Any]:
     out: Dict[str, Any] = dict(frameworks=[], native_libs=art.get("native_libs", []), packers=[])
     names = set()
@@ -792,7 +809,10 @@ def stage_framework(a: Audit, art: Dict[str, Any], srcdir: Path) -> Dict[str, An
         hit = [s for s in signs if any(n.startswith(s) or n.endswith(s) or s in n for n in names)]
         if hit:
             out["frameworks"].append(dict(name=fname, evidence=sorted(hit), implication=implication))
-            a.cover("framework", f"{fname} detected. {implication}")
+            # Kotlin is the one entry whose zip signature does not prove the app
+            # uses it, so its Coverage line is measured further down instead.
+            if fname != "Kotlin":
+                a.cover("framework", f"{fname} detected. {implication}")
 
     for sign, desc in PACKER_SIGNS.items():
         hit = sorted(n for n in names if sign in n)
@@ -826,17 +846,42 @@ def stage_framework(a: Audit, art: Dict[str, Any], srcdir: Path) -> Dict[str, An
     # --- jadx's own failure markers -----------------------------------------
     err_files: List[str] = []
     warn_files: List[str] = []
+    kt_meta = 0  # counted in this same walk rather than a second pass
     for p in java:
         try:
             txt = p.read_text(encoding="utf-8", errors="replace")
         except Exception:
             continue
+        if "kotlin.Metadata" in txt:
+            kt_meta += 1
         if JADX_ERR_RX.search(txt):
             err_files.append(str(p.relative_to(srcdir)))
         elif JADX_WARN_RX.search(txt):
             warn_files.append(str(p.relative_to(srcdir)))
     out["classes_with_jadx_errors"] = sorted(err_files)
     out["classes_with_jadx_warnings_count"] = len(warn_files)
+
+    # --- Kotlin: measured, not asserted from the bundled stdlib --------------
+    if any(f["name"] == "Kotlin" for f in out["frameworks"]):
+        verdict = kotlin_verdict(kt_meta, len(java))
+        pct = round(100.0 * kt_meta / len(java), 1) if java else None
+        out["kotlin_metadata_classes"] = kt_meta
+        out["kotlin_metadata_pct"] = pct
+        out["kotlin_verdict"] = verdict
+        if verdict == "kotlin":
+            a.cover("framework", f"Kotlin: {kt_meta} of {len(java)} decompiled classes ({pct}%) carry "
+                                 "@kotlin.Metadata, so this app is substantially Kotlin. Coroutines, "
+                                 "data classes and lambdas decompile to synthetic Java and jadx has no "
+                                 "Kotlin output mode, so read control flow with that in mind.")
+        elif verdict == "stdlib-only":
+            a.cover("framework", f"The Kotlin stdlib is bundled, but only {kt_meta} of {len(java)} "
+                                 f"decompiled classes ({pct}%) carry @kotlin.Metadata - most likely a "
+                                 "transitive dependency rather than this app's own language. No claim "
+                                 "is made here about Kotlin constructs in the app's own code. (R8 can "
+                                 "strip the annotation, so this is a floor, not a proof of absence.)")
+        else:
+            a.cover("framework", "The Kotlin stdlib is bundled, but no classes were decompiled, so "
+                                 "whether the app itself uses Kotlin is UNTESTED.")
     if err_files:
         a.cover("framework", f"jadx emitted a JADX ERROR marker in {len(err_files)} class(es); their bodies are "
                              "partly or wholly unreadable, so the code scan did not fully cover them. "
@@ -1495,6 +1540,14 @@ def selftest() -> int:
             failures.append("dex_header_stats mis-parsed a zeroed header")
         if "x" not in clip("x"):
             failures.append("clip() dropped a short line")
+        for args, want in (((1, 3899), "stdlib-only"),   # the real Flutter measurement
+                           ((0, 100), "stdlib-only"),
+                           ((5, 100), "kotlin"),         # exactly on the threshold
+                           ((50, 100), "kotlin"),
+                           ((0, 0), "unknown")):         # nothing decompiled, not "no Kotlin"
+            got = kotlin_verdict(*args)
+            if got != want:
+                failures.append(f"kotlin_verdict{args}: expected {want}, got {got}")
         for args, want in ((( 1048576, 2097152), "    1.0 MB of 2.0 MB (50%)"),
                            ((2097152, 2097152), "    2.0 MB of 2.0 MB (100%)"),
                            ((1048576, 0), "    1.0 MB"),          # no Content-Length
