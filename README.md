@@ -82,6 +82,21 @@ detection with what to use instead, packer and RASP native components, native
 `.so` inventory, an obfuscation estimate, and the list of classes where jadx
 itself emitted a `JADX ERROR`.
 
+Kotlin is **measured, not assumed**: the stdlib arrives with any transitive
+dependency, so the report counts how many decompiled classes carry
+`@kotlin.Metadata` and says `kotlin`, `stdlib-only` or `unknown` rather than
+asserting the app's language from a zip entry.
+
+**Recovered Kotlin names** — `@kotlin.Metadata` records the names the Kotlin
+compiler saw, and R8 renames the JVM identifiers without always rewriting it.
+So an obfuscated class `a.java` can give up `PaymentProcessor`, `chargeCard`,
+`apiSecret`. Better than `--deobf`, which only invents names. The full map goes
+to `kotlin-names.json`; the report tabulates the obfuscated classes, where the
+recovery is worth something. Only the `d2` name list is read — decoding `d1`
+needs the kotlin-metadata protobuf, so names are not attributed to individual
+functions, and R8 can rewrite `d2` too, which makes a name here evidence rather
+than proof.
+
 ## First-party vs vendor
 
 Findings are split into two sections. This matters more than it sounds: a

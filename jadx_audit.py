@@ -781,6 +781,51 @@ PACKER_SIGNS = {
 }
 
 
+KT_META_RX = re.compile(r"@kotlin\.Metadata\(([^\n]*)\)")
+KT_D2_RX = re.compile(r"d2\s*=\s*\{([^}]*)\}")
+KT_K_RX = re.compile(r"\bk\s*=\s*(\d+)")
+KT_STR_RX = re.compile(r'"((?:[^"\\]|\\.)*)"')
+KT_IDENT_RX = re.compile(r"[A-Za-z_][A-Za-z0-9_$.\-]+$")
+# k values from kotlin.Metadata: what the annotated class actually is.
+KT_KINDS = {1: "class", 2: "file facade", 3: "synthetic class",
+            4: "multi-file class facade", 5: "multi-file class part"}
+
+
+def kotlin_names_from_source(txt: str) -> Dict[str, Any]:
+    """Pull original Kotlin names out of a decompiled class's @kotlin.Metadata.
+
+    d2 holds names the Kotlin compiler recorded. R8 renames the JVM identifiers
+    without always rewriting d2, so on an obfuscated app these are the real
+    names - better than --deobf, which only invents them.
+
+    Only d2's string list is read. Decoding d1 needs the kotlin-metadata
+    protobuf schema, which a stdlib-only tool is not going to carry, so
+    parameter-to-function attribution is out of reach here.
+
+    shortcut: the d2 scan stops at the first '}', so a name containing a closing
+    brace would truncate the list; Kotlin identifiers cannot contain one.
+    """
+    m = KT_META_RX.search(txt)
+    if not m:
+        return {}
+    args = m.group(1)
+    kind = KT_K_RX.search(args)
+    d2 = KT_D2_RX.search(args)
+    names: List[str] = []
+    if d2:
+        for s in KT_STR_RX.findall(d2.group(1)):
+            if not s or s.startswith("["):
+                continue
+            if s.startswith("L") and s.endswith(";"):
+                continue  # JVM type signature, not a name
+            if len(s) < 2 or not KT_IDENT_RX.match(s):
+                continue  # single-letter type params, descriptors, punctuation
+            names.append(s)
+    k = int(kind.group(1)) if kind else None
+    return dict(kind=k, kind_name=KT_KINDS.get(k or 0, "unknown"),
+                names=sorted(set(names)))
+
+
 def kotlin_verdict(meta_classes: int, total_classes: int) -> str:
     """Is this app actually Kotlin, or does it just bundle the Kotlin stdlib?
 
@@ -847,6 +892,8 @@ def stage_framework(a: Audit, art: Dict[str, Any], srcdir: Path) -> Dict[str, An
     err_files: List[str] = []
     warn_files: List[str] = []
     kt_meta = 0  # counted in this same walk rather than a second pass
+    kt_names: List[Dict[str, Any]] = []
+    kt_unparsed: List[str] = []
     for p in java:
         try:
             txt = p.read_text(encoding="utf-8", errors="replace")
@@ -854,6 +901,12 @@ def stage_framework(a: Audit, art: Dict[str, Any], srcdir: Path) -> Dict[str, An
             continue
         if "kotlin.Metadata" in txt:
             kt_meta += 1
+            kt = kotlin_names_from_source(txt)
+            rel = str(p.relative_to(srcdir))
+            if kt.get("names"):
+                kt_names.append(dict(klass=rel, obfuscated=len(p.stem) <= 2, **kt))
+            else:
+                kt_unparsed.append(rel)
         if JADX_ERR_RX.search(txt):
             err_files.append(str(p.relative_to(srcdir)))
         elif JADX_WARN_RX.search(txt):
@@ -882,6 +935,29 @@ def stage_framework(a: Audit, art: Dict[str, Any], srcdir: Path) -> Dict[str, An
         else:
             a.cover("framework", "The Kotlin stdlib is bundled, but no classes were decompiled, so "
                                  "whether the app itself uses Kotlin is UNTESTED.")
+
+    # --- original names recovered from @kotlin.Metadata ----------------------
+    out["kotlin_names"] = kt_names
+    out["kotlin_names_classes"] = len(kt_names)
+    out["kotlin_names_total"] = sum(len(k["names"]) for k in kt_names)
+    out["kotlin_names_obfuscated_classes"] = sum(1 for k in kt_names if k["obfuscated"])
+    out["kotlin_names_unparsed"] = sorted(kt_unparsed)
+    if kt_names:
+        (a.outdir / "kotlin-names.json").write_text(
+            json.dumps(kt_names, indent=2), encoding="utf-8")
+        a.cover("framework", f"Recovered {out['kotlin_names_total']} original Kotlin name(s) from "
+                             f"@kotlin.Metadata across {len(kt_names)} class(es), "
+                             f"{out['kotlin_names_obfuscated_classes']} of them obfuscated. Complete "
+                             f"map: kotlin-names.json. These are the names the Kotlin compiler "
+                             f"recorded, so where R8 renamed the JVM identifiers and left d2 alone they "
+                             f"are the real ones - but R8 can rewrite d2 too, so a name here is "
+                             f"evidence, not proof. Only d2 is read; d1 needs the kotlin-metadata "
+                             f"protobuf, so names are NOT attributed to individual functions.")
+    if kt_unparsed:
+        a.cover("framework", f"{len(kt_unparsed)} class(es) carry @kotlin.Metadata but yielded no "
+                             "readable names - annotation reduced to d1 only, or d2 rewritten. Their "
+                             "names are unrecovered, and the complete list of those classes is in "
+                             "raw/framework.json under kotlin_names_unparsed.")
     if err_files:
         a.cover("framework", f"jadx emitted a JADX ERROR marker in {len(err_files)} class(es); their bodies are "
                              "partly or wholly unreadable, so the code scan did not fully cover them. "
@@ -1254,6 +1330,29 @@ def write_reports(a: Audit) -> None:
     for p in perms:
         L.append(f"- `{p}`")
     L.append("")
+    kt = frw.get("kotlin_names") or []
+    if kt:
+        obf = [k for k in kt if k.get("obfuscated")]
+        L.append("## Recovered Kotlin names")
+        L.append("")
+        L.append(f"{frw.get('kotlin_names_total', 0)} name(s) from `@kotlin.Metadata` across "
+                 f"{len(kt)} class(es). Complete map: `kotlin-names.json`.")
+        L.append("")
+        if obf:
+            L.append(f"The {len(obf)} class(es) below have obfuscated file names, which is where the "
+                     f"recovery is worth something - jadx's `--deobf` invents names, these are the ones "
+                     f"the Kotlin compiler recorded.")
+            L.append("")
+            L.append("| Class | Kind | Original names |")
+            L.append("|---|---|---|")
+            for k in obf:
+                L.append(f"| `{k['klass']}` | {k.get('kind_name', '?')} | "
+                         + ", ".join(f"`{n}`" for n in k["names"]) + " |")
+        else:
+            L.append("No class carrying metadata has an obfuscated file name, so there is nothing to "
+                     "recover here - the names in the code already match. Not tabulated to keep this "
+                     "report readable; every entry is in `kotlin-names.json`.")
+        L.append("")
     L.append("### Native libraries (inventoried, not analyzed)")
     L.append("")
     for n in frw.get("native_libs", []) or ["(none)"]:
@@ -1540,6 +1639,30 @@ def selftest() -> int:
             failures.append("dex_header_stats mis-parsed a zeroed header")
         if "x" not in clip("x"):
             failures.append("clip() dropped a short line")
+        # The metadata miner, against a real annotation taken from a decompiled
+        # kotlinx-coroutines class. d2 mixes names with JVM signatures and type
+        # parameters; only the names may come back.
+        real = ('@kotlin.Metadata(mv = {2, 2, 0}, k = 2, xi = 48, d1 = {"\\u0000\\u0012\\n"}, '
+                'd2 = {"probeCoroutineCreated", "Lkotlin/coroutines/Continuation;", "T", '
+                '"completion", "probeCoroutineResumed", "", "frame", "probeCoroutineSuspended", '
+                '"kotlinx-coroutines-integration-testing_debugAgentTest"})\n'
+                'public final class DebugProbesKt {')
+        got = kotlin_names_from_source(real)
+        if got.get("kind") != 2 or got.get("kind_name") != "file facade":
+            failures.append(f"kotlin metadata kind misread: {got.get('kind')}/{got.get('kind_name')}")
+        for want_name in ("probeCoroutineCreated", "probeCoroutineResumed",
+                          "probeCoroutineSuspended", "completion", "frame"):
+            if want_name not in got.get("names", []):
+                failures.append(f"kotlin miner lost the name {want_name!r}")
+        for not_name in ("Lkotlin/coroutines/Continuation;", "T", ""):
+            if not_name in got.get("names", []):
+                failures.append(f"kotlin miner kept a non-name: {not_name!r}")
+        if kotlin_names_from_source("public class Plain {}") != {}:
+            failures.append("kotlin miner invented metadata where there is none")
+        stripped = kotlin_names_from_source('@kotlin.Metadata(k = 1, d1 = {"\\u0000"})\nclass a {')
+        if stripped.get("names") != [] or stripped.get("kind") != 1:
+            failures.append(f"d1-only metadata should yield kind 1 and no names: {stripped}")
+
         for args, want in (((1, 3899), "stdlib-only"),   # the real Flutter measurement
                            ((0, 100), "stdlib-only"),
                            ((5, 100), "kotlin"),         # exactly on the threshold
